@@ -24,15 +24,81 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Disk I/O manager using Java NIO
- * Simulates io_uring-style asynchronous I/O with completion queues
- * <p>
- * Key features:
- * - Asynchronous read/write operations
- * - Batch I/O submission (like io_uring)
- * - Direct I/O support (bypasses page cache)
- * - Completion queue for tracking operations
- * - Statistics tracking
+ * Asynchronous disk I/O manager inspired by Linux io_uring.
+ * 
+ * WHY: Disk I/O is slow (ms latencies) compared to memory (ns latencies).
+ * Traditional blocking I/O would stall threads waiting for disk, wasting CPU.
+ * Synchronous writes create bottlenecks (can't do other work while waiting).
+ * The solution: asynchronous I/O where operations return immediately and
+ * complete in background, freeing threads to do useful work.
+ * 
+ * HOW: Uses Java NIO's AsynchronousFileChannel to achieve async I/O:
+ * 1. SUBMISSION: Submit read/write operations, get CompletableFuture
+ * 2. NON-BLOCKING: Thread immediately continues, doesn't wait for disk
+ * 3. COMPLETION: Operation completes in background on I/O thread
+ * 4. NOTIFICATION: CompletableFuture resolves when operation done
+ * 5. BATCHING: Multiple operations submitted together (amortize overhead)
+ * 
+ * ASYNC READ PATH:
+ * ```
+ * Request read(pageId) → Check existence → Open channel
+ *                               ↓
+ *                   Submit async read → Return future (fast!)
+ *                               ↓
+ *                     (I/O thread reads)
+ *                               ↓
+ *                   Future completes → Callback with data
+ * ```
+ * 
+ * ASYNC WRITE PATH:
+ * ```
+ * Request write(pageId, data) → Create file → Open channel
+ *                                     ↓
+ *                       Submit async write → Return future (fast!)
+ *                                     ↓
+ *                           (I/O thread writes)
+ *                                     ↓
+ *                             fsync → Close → Future completes
+ * ```
+ * 
+ * BATCH OPERATIONS:
+ * Writing 100 pages individually: 100 function calls, 100 context switches
+ * Writing 100 pages batched: 1 function call, submits all at once
+ * Benefit: Amortizes overhead, better parallelism on multi-queue SSDs
+ * 
+ * DIRECT I/O MODE:
+ * - Bypasses OS page cache for predictable performance
+ * - Uses O_DIRECT equivalent (direct ByteBuffers)
+ * - Reduces memory pressure (no double caching)
+ * - Better for database workloads with own cache
+ * 
+ * FILE ORGANIZATION:
+ * - Pages partitioned into subdirectories (1000 pages each)
+ * - Avoids too many files in single directory (filesystem limits)
+ * - Format: dir_000000/page_0000000001.dat
+ * 
+ * TRADE-OFFS:
+ * - Pro: High throughput (multiple operations in flight)
+ * - Pro: Low latency (no blocking waits)
+ * - Pro: Efficient batching (amortize overhead)
+ * - Pro: Thread pool prevents thread explosion
+ * - Con: More complex than blocking I/O
+ * - Con: Need to handle futures/callbacks
+ * - Con: Memory overhead for direct buffers
+ * 
+ * PERFORMANCE:
+ * - Single operation: O(1) submission + O(disk) async completion
+ * - Batch of k ops: O(k) submission + O(disk) parallel completion
+ * - Thread pool: Fixed N threads prevent resource exhaustion
+ * - Typical: 10K-100K IOPS on modern NVMe SSDs
+ * 
+ * VS LINUX IO_URING:
+ * - io_uring: Kernel-level, true zero-copy, shared memory rings
+ * - This impl: User-space, Java NIO, thread pool
+ * - Both: Async submission, batch operations, completion notifications
+ * - Trade-off: Easier to use but slightly lower performance
+ * 
+ * Thread-safety: Thread-safe. Uses thread pool for I/O operations.
  */
 public class DiskIOManager {
     private final Path dataDirectory;
